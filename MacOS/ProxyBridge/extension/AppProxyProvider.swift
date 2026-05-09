@@ -53,17 +53,12 @@ struct ProxyRule: Codable {
         self.enabled = enabled
     }
     
-    func matchesProcess(bundleId: String, processName: String?) -> Bool {
-        if Self.matchProcessList(processNames, processPath: bundleId) {
-            return true
-        }
-        
-        if let procName = processName {
-            if Self.matchProcessList(processNames, processPath: procName) {
+    func matchesProcess(identifiers: [String]) -> Bool {
+        for id in identifiers {
+            if Self.matchProcessList(processNames, processPath: id) {
                 return true
             }
         }
-        
         return false
     }
     
@@ -99,25 +94,31 @@ struct ProxyRule: Codable {
         
         let isFullPathPattern = pattern.contains("/") || pattern.contains("\\")
         let matchTarget = isFullPathPattern ? processPath : filename
+        let lowerTarget = matchTarget.lowercased()
+        let lowerPattern = pattern.lowercased()
         
-        if pattern.hasSuffix("*") {
-            let prefix = String(pattern.dropLast())
-            return matchTarget.lowercased().hasPrefix(prefix.lowercased())
+        if lowerPattern.hasPrefix("*") && lowerPattern.hasSuffix("*") && lowerPattern.count >= 2 {
+            let inner = String(lowerPattern.dropFirst().dropLast())
+            return lowerTarget.contains(inner)
         }
         
-        if pattern.hasPrefix("*") {
-            let suffix = String(pattern.dropFirst())
-            return matchTarget.lowercased().hasSuffix(suffix.lowercased())
+        if lowerPattern.hasSuffix("*") {
+            let prefix = String(lowerPattern.dropLast())
+            return lowerTarget.hasPrefix(prefix)
         }
         
-        if let starIndex = pattern.firstIndex(of: "*") {
-            let prefix = String(pattern[..<starIndex])
-            let suffix = String(pattern[pattern.index(after: starIndex)...])
-            let lower = matchTarget.lowercased()
-            return lower.hasPrefix(prefix.lowercased()) && lower.hasSuffix(suffix.lowercased())
+        if lowerPattern.hasPrefix("*") {
+            let suffix = String(lowerPattern.dropFirst())
+            return lowerTarget.hasSuffix(suffix)
         }
         
-        return matchTarget.lowercased() == pattern.lowercased()
+        if let starIndex = lowerPattern.firstIndex(of: "*") {
+            let prefix = String(lowerPattern[..<starIndex])
+            let suffix = String(lowerPattern[lowerPattern.index(after: starIndex)...])
+            return lowerTarget.hasPrefix(prefix) && lowerTarget.hasSuffix(suffix)
+        }
+        
+        return lowerTarget == lowerPattern
     }
     
     private static func matchIPList(_ ipList: String, ipString: String) -> Bool {
@@ -235,12 +236,30 @@ class AppProxyProvider: NETransparentProxyProvider {
     private let logQueueLock = NSLock()
     private let dateFormatter: ISO8601DateFormatter = ISO8601DateFormatter()
     
+    struct ProcessIdentity {
+        let name: String
+        let fullPath: String
+        let enclosingBundleId: String?
+    }
+
     // cache results so each process only instead of per-connection.
-    private var pidCache: [pid_t: String] = [:]
+    private var pidCache: [pid_t: ProcessIdentity] = [:]
     private let pidCacheLock = NSLock()
     private static let pidCacheMaxSize = 256
     
-    private func getProcessName(from metaData: NEFlowMetaData) -> String? {
+    private func getAppBundleId(from executablePath: String) -> String? {
+        guard let range = executablePath.range(of: ".app/") else { return nil }
+        let appPath = String(executablePath[..<range.upperBound])
+        let bundlePath = String(appPath.dropLast())
+        let infoPlistPath = bundlePath + "/Contents/Info.plist"
+        if let dict = NSDictionary(contentsOfFile: infoPlistPath) as? [String: Any],
+           let bundleId = dict["CFBundleIdentifier"] as? String {
+            return bundleId
+        }
+        return nil
+    }
+    
+    private func getProcessIdentity(from metaData: NEFlowMetaData) -> ProcessIdentity? {
         guard let auditTokenData = metaData.sourceAppAuditToken else {
             return nil
         }
@@ -272,16 +291,19 @@ class AppProxyProvider: NETransparentProxyProvider {
         
         let fullPath = String(cString: pathBuffer)
         let processName = (fullPath as NSString).lastPathComponent
+        let enclosingBundleId = getAppBundleId(from: fullPath)
+        
+        let identity = ProcessIdentity(name: processName, fullPath: fullPath, enclosingBundleId: enclosingBundleId)
         
         // Store in cache (evict all if too large - processes rarely exceed this)
         pidCacheLock.lock()
         if pidCache.count >= AppProxyProvider.pidCacheMaxSize {
             pidCache.removeAll(keepingCapacity: true)
         }
-        pidCache[pid] = processName
+        pidCache[pid] = identity
         pidCacheLock.unlock()
         
-        return processName
+        return identity
     }
     
     private var _trafficLoggingEnabled: Int32 = 1  // atomic: 1=enabled, 0=disabled
@@ -562,8 +584,18 @@ class AppProxyProvider: NETransparentProxyProvider {
             portStr = "unknown"
         }
         
-        let processName = getProcessName(from: metaData)
-        let displayName = processName ?? processPath
+        var identifiers: [String] = []
+        if !processPath.isEmpty { identifiers.append(processPath) }
+        
+        var displayName = processPath
+        if let identity = getProcessIdentity(from: metaData) {
+            identifiers.append(identity.name)
+            identifiers.append(identity.fullPath)
+            if let bundleId = identity.enclosingBundleId {
+                identifiers.append(bundleId)
+            }
+            displayName = identity.name
+        }
         
         proxyLock.lock()
         let hasProxyConfig = (proxyHost != nil && proxyPort != nil)
@@ -574,7 +606,7 @@ class AppProxyProvider: NETransparentProxyProvider {
             return false
         }
         
-        let matchedRule = findMatchingRule(bundleId: processPath, processName: processName, destination: destination, port: portNum, connectionProtocol: .tcp, checkIpPort: true)
+        let matchedRule = findMatchingRule(identifiers: identifiers, destination: destination, port: portNum, connectionProtocol: .tcp, checkIpPort: true)
         
         if let rule = matchedRule {
             let action = rule.action.rawValue
@@ -600,13 +632,23 @@ class AppProxyProvider: NETransparentProxyProvider {
     
     private func handleUDPFlow(_ flow: NEAppProxyUDPFlow) -> Bool {
         var processPath = "unknown"
-        var processName: String?
+        var identifiers: [String] = []
+        var displayName = "unknown"
+        
         if let metaData = flow.metaData as? NEFlowMetaData {
             processPath = metaData.sourceAppSigningIdentifier
-            processName = getProcessName(from: metaData)
+            if !processPath.isEmpty { identifiers.append(processPath) }
+            
+            displayName = processPath
+            if let identity = getProcessIdentity(from: metaData) {
+                identifiers.append(identity.name)
+                identifiers.append(identity.fullPath)
+                if let bundleId = identity.enclosingBundleId {
+                    identifiers.append(bundleId)
+                }
+                displayName = identity.name
+            }
         }
-        
-        let displayName = processName ?? processPath
         
         if processPath == "com.interceptsuite.ProxyBridge" || processPath == "com.interceptsuite.ProxyBridge.extension" {
             return false
@@ -622,7 +664,7 @@ class AppProxyProvider: NETransparentProxyProvider {
             return false
         }
         
-        let matchedRule = findMatchingRule(bundleId: processPath, processName: processName, destination: "", port: 0, connectionProtocol: .udp, checkIpPort: false)
+        let matchedRule = findMatchingRule(identifiers: identifiers, destination: "", port: 0, connectionProtocol: .udp, checkIpPort: false)
         
         if let rule = matchedRule {
             switch rule.action {
@@ -1268,7 +1310,7 @@ class AppProxyProvider: NETransparentProxyProvider {
     override func observeValue(forKeyPath keyPath: String?, of object: Any?, change: [NSKeyValueChangeKey : Any]?, context: UnsafeMutableRawPointer?) {
     }
     
-    private func findMatchingRule(bundleId: String, processName: String?, destination: String, port: UInt16, connectionProtocol: RuleProtocol, checkIpPort: Bool) -> ProxyRule? {
+    private func findMatchingRule(identifiers: [String], destination: String, port: UInt16, connectionProtocol: RuleProtocol, checkIpPort: Bool) -> ProxyRule? {
         rulesLock.lock()
         let currentRules = rules
         rulesLock.unlock()
@@ -1278,7 +1320,7 @@ class AppProxyProvider: NETransparentProxyProvider {
         for rule in currentRules {
             guard rule.enabled else { continue }
             
-            // check protocol firstß
+            // check protocol first
             if rule.ruleProtocol != .both && rule.ruleProtocol != connectionProtocol {
                 continue
             }
@@ -1311,7 +1353,7 @@ class AppProxyProvider: NETransparentProxyProvider {
             }
             
             // Specific process rule - check if it matches
-            if rule.matchesProcess(bundleId: bundleId, processName: processName) {
+            if rule.matchesProcess(identifiers: identifiers) {
                 // Process matched! Check IP and port filters
                 if checkIpPort {
                     if rule.matchesIP(destination) && rule.matchesPort(port) {
